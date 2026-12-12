@@ -13,12 +13,15 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import os
+import signal
 import socket
 import subprocess
 
 import orjson
 
 from ramune_ida.protocol import Request, Response
+from ramune_ida.worker.limits import ENV_MEM_LIMIT
 from ramune_ida.worker.plugins import ENV_PLUGIN_DIR
 from ramune_ida.worker.socket_io import ENV_SOCK_FD
 
@@ -38,9 +41,15 @@ class WorkerHandle:
     must ensure only one ``execute()`` runs at a time per handle.
     """
 
-    def __init__(self, python_path: str = "python", plugin_dir: str | None = None) -> None:
+    def __init__(
+        self,
+        python_path: str = "python",
+        plugin_dir: str | None = None,
+        mem_limit: int = 0,
+    ) -> None:
         self._python_path = python_path
         self._plugin_dir = plugin_dir
+        self._mem_limit = mem_limit
 
         self.instance_id: str = ""
 
@@ -60,10 +69,13 @@ class WorkerHandle:
         child_fd = child_sock.fileno()
 
         try:
-            env = dict(__import__("os").environ)
+            env = dict(os.environ)
             env[ENV_SOCK_FD] = str(child_fd)
             if self._plugin_dir:
                 env[ENV_PLUGIN_DIR] = self._plugin_dir
+            env.pop(ENV_MEM_LIMIT, None)
+            if self._mem_limit > 0:
+                env[ENV_MEM_LIMIT] = str(self._mem_limit)
 
             self._proc = subprocess.Popen(
                 [self._python_path, "-m", "ramune_ida.worker.main"],
@@ -150,5 +162,22 @@ class WorkerHandle:
             raise WorkerDead("socket closed")
         line = await self._reader.readline()
         if not line:
-            raise WorkerDead("socket EOF — worker process died")
+            status = await self._exit_status()
+            raise WorkerDead(f"socket EOF — worker process died{status}")
         return Response.from_dict(orjson.loads(line))
+
+    async def _exit_status(self, timeout: float = 2.0) -> str:
+        """Reap the exited worker and describe how it ended, e.g. `` (SIGABRT)``."""
+        proc = self._proc
+        if proc is None:
+            return ""
+        try:
+            code = await asyncio.to_thread(proc.wait, timeout)
+        except subprocess.TimeoutExpired:
+            return ""
+        if code < 0:
+            try:
+                return f" ({signal.Signals(-code).name})"
+            except ValueError:
+                return f" (signal {-code})"
+        return f" (exit code {code})"

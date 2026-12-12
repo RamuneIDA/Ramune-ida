@@ -78,6 +78,26 @@ async def test_crash_during_execution_fails_task(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_crash_message_mentions_memory_limit(tmp_path):
+    """With a memory cap configured, the crash message includes the reason and cap."""
+    p = _make_project(tmp_path)
+    p._worker_mem_limit = 2 * 1024**3
+
+    handle = _make_mock_handle()
+    handle.execute = AsyncMock(
+        side_effect=WorkerDead("socket EOF — worker process died (SIGABRT)")
+    )
+    p._handle = handle
+    p._limiter.on_spawned(p.project_id)
+
+    task = await p.execute(Ping())
+
+    assert task.status == TaskStatus.FAILED
+    assert "SIGABRT" in task.error.message
+    assert "2048 MiB" in task.error.message
+
+
+@pytest.mark.asyncio
 async def test_crash_decrements_limiter(tmp_path):
     """Limiter count decreases when worker crashes."""
     p = _make_project(tmp_path)

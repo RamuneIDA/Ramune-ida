@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import time
 
 from ramune_ida.config import ServerConfig
 from ramune_ida.limiter import Limiter
@@ -40,6 +41,7 @@ class AppState:
 
         self._project_lock = asyncio.Lock()
         self._auto_save_task: asyncio.Task[None] | None = None
+        self._reap_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -53,6 +55,10 @@ class AppState:
         if self.config.auto_save_interval > 0:
             self._auto_save_task = asyncio.create_task(
                 self._auto_save_loop(), name="auto-save"
+            )
+        if self.config.idle_timeout > 0:
+            self._reap_task = asyncio.create_task(
+                self._reap_loop(), name="idle-reaper"
             )
 
     def _recover_projects(self, base: str) -> None:
@@ -69,18 +75,20 @@ class AppState:
                 limiter=self.limiter,
                 worker_python=self.config.worker_python,
                 plugin_dir=self.config.resolved_plugin_dir,
+                worker_mem_limit=self.config.worker_mem_limit,
             )
             self.projects[project_id] = project
             log.info("Recovered project %s", project_id)
 
 
     async def shutdown(self) -> None:
-        if self._auto_save_task is not None:
-            self._auto_save_task.cancel()
-            try:
-                await self._auto_save_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._auto_save_task, self._reap_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
         # Graceful close: save databases before killing workers
         active = [
@@ -164,6 +172,7 @@ class AppState:
                 worker_python=self.config.worker_python,
                 plugin_dir=self.config.resolved_plugin_dir,
                 outputs_dir=outputs_dir,
+                worker_mem_limit=self.config.worker_mem_limit,
             )
             self.projects[project_id] = project
             log.info("Opened project %s", project_id)
@@ -225,3 +234,46 @@ class AppState:
                     log.warning(
                         "Auto-save failed for %s", pid, exc_info=True
                     )
+
+    # ------------------------------------------------------------------
+    # Idle worker reaping
+    # ------------------------------------------------------------------
+
+    async def _reap_loop(self) -> None:
+        """Save then kill workers idle past ``idle_timeout``.
+
+        Frees worker memory and the instance slot; the Project and its on-disk
+        IDB stay, so the next command transparently respawns the worker.  This
+        bounds memory when a caller (e.g. the platform) archives a project
+        without calling ``close_project`` — otherwise the worker would sit
+        loaded indefinitely.
+        """
+        timeout = self.config.idle_timeout
+        interval = max(1.0, min(timeout, 60.0))
+        while True:
+            await asyncio.sleep(interval)
+            now = time.monotonic()
+            for pid in list(self.limiter.active_projects):
+                project = self.projects.get(pid)
+                if project is None or project._handle is None:
+                    continue
+                if project.has_active_tasks:
+                    continue
+                idle = now - project.last_accessed
+                if idle < timeout:
+                    continue
+                try:
+                    await asyncio.wait_for(project.save(), timeout=30.0)
+                except Exception:
+                    log.warning(
+                        "Pre-reap save failed for %s", pid, exc_info=True
+                    )
+                # A real command may have arrived while we were saving.
+                if project.has_active_tasks:
+                    continue
+                project.force_close()
+                log.info(
+                    "Reaped idle worker for project %s (idle %.0fs); "
+                    "IDB kept on disk, reopens on next use",
+                    pid, idle,
+                )

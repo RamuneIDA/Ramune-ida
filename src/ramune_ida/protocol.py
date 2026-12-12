@@ -39,6 +39,7 @@ class ErrorCode(IntEnum):
     TIMEOUT = -14
     PYTHON_EXEC_ERROR = -15
     CANCELLED = -16
+    OUT_OF_MEMORY = -17
 
 
 class ErrorInfo(BaseModel, frozen=True):

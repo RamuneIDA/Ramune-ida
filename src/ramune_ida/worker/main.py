@@ -42,7 +42,10 @@ def _run_worker() -> None:
     import signal
     import traceback
 
-    # Must be the first import — initialises the IDA kernel.
+    from ramune_ida.worker.limits import apply_from_env
+    apply_from_env()
+
+    # Must be the first IDA import — initialises the IDA kernel.
     import idapro  # noqa: F401
 
     # Register lifecycle command handlers (decorator side-effect).

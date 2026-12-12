@@ -177,12 +177,14 @@ class Project:
         worker_python: str = "python",
         plugin_dir: str | None = None,
         outputs_dir: str | None = None,
+        worker_mem_limit: int = 0,
     ) -> None:
         self.project_id = project_id
         self.work_dir = work_dir
         self._limiter = limiter
         self._worker_python = worker_python
         self._plugin_dir = plugin_dir
+        self._worker_mem_limit = worker_mem_limit
         self._outputs_dir_override = outputs_dir
 
         self.exe_path: str | None = None
@@ -257,10 +259,19 @@ class Project:
         self._tasks[task.task_id] = task
         return task
 
-    async def execute(self, cmd: Command, timeout: float | None = None) -> Task:
-        """Submit a command and optionally wait for completion."""
+    async def execute(
+        self, cmd: Command, timeout: float | None = None, *, touch: bool = True
+    ) -> Task:
+        """Submit a command and optionally wait for completion.
+
+        *touch* records this as caller activity (bumps ``last_accessed``, which
+        the idle reaper watches).  Internal maintenance (auto-save, pre-reap
+        save) passes ``touch=False`` so it doesn't look like real use and keep
+        an otherwise-idle worker alive forever.
+        """
         task = self._submit(cmd)
-        self.last_accessed = time.monotonic()
+        if touch:
+            self.last_accessed = time.monotonic()
 
         if timeout is not None and timeout > 0:
             try:
@@ -326,7 +337,7 @@ class Project:
         Flushes to IDA component files and also packs a .i64 snapshot
         so that crash recovery can fall back to it.
         """
-        return await self.execute(SaveDatabase(idb_path=self.idb_path))
+        return await self.execute(SaveDatabase(idb_path=self.idb_path), touch=False)
 
     # ==================================================================
     # Task execution
@@ -350,7 +361,7 @@ class Project:
                     task.complete(resp.result)
         except asyncio.CancelledError:
             task.cancel()
-        except WorkerDead:
+        except WorkerDead as exc:
             if self._handle is not None:
                 self._handle.kill()
                 self._handle = None
@@ -360,14 +371,27 @@ class Project:
             elif task.status != TaskStatus.CANCELLED:
                 task.fail(ErrorInfo(
                     code=ErrorCode.INTERNAL_ERROR,
-                    message=(
-                        "Worker crashed during execution. "
-                        "Changes since last auto-save may be lost. "
-                        "The next command will automatically restart the worker."
-                    ),
+                    message=self._crash_message(exc),
                 ))
         except Exception as exc:
             task.fail(ErrorInfo(code=ErrorCode.INTERNAL_ERROR, message=str(exc)))
+
+    def _crash_message(self, exc: WorkerDead) -> str:
+        return (
+            f"Worker crashed during execution: {exc}. "
+            "Changes since last auto-save may be lost. "
+            "The next command will automatically restart the worker."
+            + self._mem_limit_note()
+        )
+
+    def _mem_limit_note(self) -> str:
+        if self._worker_mem_limit <= 0:
+            return ""
+        mib = self._worker_mem_limit // (1024 * 1024)
+        return (
+            f" Note: workers are capped at {mib} MiB of memory; "
+            "memory-heavy tasks may fail when they exceed it."
+        )
 
     async def _ensure_worker(self) -> None:
         if self._handle is not None:
@@ -382,7 +406,11 @@ class Project:
             )
         if not self._limiter.can_spawn:
             raise RuntimeError("no instance available")
-        handle = WorkerHandle(python_path=self._worker_python, plugin_dir=self._plugin_dir)
+        handle = WorkerHandle(
+            python_path=self._worker_python,
+            plugin_dir=self._plugin_dir,
+            mem_limit=self._worker_mem_limit,
+        )
         await handle.spawn(cwd=self.work_dir)
         self._limiter.on_spawned(self.project_id)
         try:
@@ -391,6 +419,7 @@ class Project:
             if resp.error:
                 raise RuntimeError(
                     f"open_database failed: {resp.error.message}"
+                    + self._mem_limit_note()
                 )
             if isinstance(resp.result, dict) and resp.result.get("idb_path"):
                 self.idb_path = resp.result["idb_path"]

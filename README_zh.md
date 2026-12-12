@@ -231,6 +231,7 @@ uv run ramune-ida --web
 |------|--------|------|
 | `url` | `http://127.0.0.1:8000` | 传输协议地址 |
 | `--worker-python` | `python` | Worker 子进程使用的 Python 解释器 |
+| `--worker-mem-limit` | `0` | 单个 Worker 内存上限，如 `4G`、`512M`（0 = 不限）。基于 `RLIMIT_DATA`，无需 cgroup 权限，容器内可用 |
 | `--soft-limit` | `4` | 并发 Worker 建议上限 |
 | `--hard-limit` | `8` | 并发 Worker 硬上限（0 = 不限） |
 | `--data-dir` | `~/.ramune-ida` | 数据目录（项目 + 插件）（`RAMUNE_DATA_DIR`） |

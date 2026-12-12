@@ -117,6 +117,10 @@ def dispatch(request: Request) -> Response:
         return Response.ok(request.id, result)
     except CancelledError:
         return Response.fail(request.id, ErrorCode.CANCELLED, "Task cancelled")
+    except MemoryError:
+        # Build the response outside the except block, once the traceback
+        # (and the handler frames holding the allocations) has been released.
+        pass
     except (HandlerError, ToolError) as exc:
         return Response.fail(request.id, exc.code, str(exc))
     except Exception as exc:
@@ -127,6 +131,10 @@ def dispatch(request: Request) -> Response:
     finally:
         sys.setprofile(None)
         cancel.reset()
+    return Response.fail(
+        request.id, ErrorCode.OUT_OF_MEMORY,
+        "Worker ran out of memory (worker memory limit may be too low)",
+    )
 
 
 class CancelledError(BaseException):

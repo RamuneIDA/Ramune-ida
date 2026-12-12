@@ -362,6 +362,7 @@ class TestServerConfig:
         cfg = ServerConfig()
         assert cfg.soft_limit == 4
         assert cfg.hard_limit == 8
+        assert cfg.worker_mem_limit == 0
 
     def test_resolved_work_base_dir(self):
         cfg = ServerConfig(data_dir="~/test-dir")
@@ -386,3 +387,114 @@ class TestCli:
         from ramune_ida.cli import parse_transport_url
         with pytest.raises(ValueError):
             parse_transport_url("ftp://host:21")
+
+    @pytest.mark.parametrize("text, expected", [
+        ("0", 0),
+        ("4096", 4096),
+        ("512M", 512 * 1024**2),
+        ("4g", 4 * 1024**3),
+        ("1.5GiB", int(1.5 * 1024**3)),
+        ("256MB", 256 * 1024**2),
+        ("100B", 100),
+    ])
+    def test_parse_size(self, text, expected):
+        from ramune_ida.cli import parse_size
+        assert parse_size(text) == expected
+
+    @pytest.mark.parametrize("text", ["", "B", "abc", "-1G", "inf", "nan", "4X"])
+    def test_parse_size_invalid(self, text):
+        import argparse
+        from ramune_ida.cli import parse_size
+        with pytest.raises(argparse.ArgumentTypeError):
+            parse_size(text)
+
+
+# ── Worker memory limit ───────────────────────────────────────────
+
+
+_LIMIT_PROBE = r"""
+import resource
+from ramune_ida.worker.limits import apply_from_env
+limit = apply_from_env()
+soft, hard = resource.getrlimit(resource.RLIMIT_DATA)
+try:
+    resource.setrlimit(resource.RLIMIT_DATA, (soft, resource.RLIM_INFINITY))
+    raised = True
+except (ValueError, OSError):
+    raised = False
+try:
+    buf = bytearray(1024**3)
+    oom = False
+except MemoryError:
+    oom = True
+print(limit, soft == hard == (limit or resource.RLIM_INFINITY), raised, oom)
+"""
+
+
+def _run_limit_probe(env_value: str | None) -> list[str]:
+    import subprocess
+    from ramune_ida.worker.limits import ENV_MEM_LIMIT
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(os.path.dirname(__file__), "..", "src")
+    env.pop(ENV_MEM_LIMIT, None)
+    if env_value is not None:
+        env[ENV_MEM_LIMIT] = env_value
+    out = subprocess.run(
+        [sys.executable, "-c", _LIMIT_PROBE],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    return out.stdout.split()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_DATA semantics are Linux-specific")
+class TestWorkerMemLimit:
+    def test_limit_enforced(self):
+        limit = 256 * 1024**2
+        assert _run_limit_probe(str(limit)) == [str(limit), "True", "False", "True"]
+
+    def test_zero_means_unlimited(self):
+        assert _run_limit_probe("0") == ["0", "True", "True", "False"]
+
+    def test_unset_means_unlimited(self):
+        assert _run_limit_probe(None) == ["0", "True", "True", "False"]
+
+
+class TestWorkerHandleExit:
+    @pytest.mark.asyncio
+    async def test_exit_status_signal(self):
+        import subprocess
+        from ramune_ida.worker_handle import WorkerHandle
+
+        h = WorkerHandle()
+        h._proc = subprocess.Popen([
+            sys.executable, "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGABRT)",
+        ])
+        assert await h._exit_status() == " (SIGABRT)"
+
+    @pytest.mark.asyncio
+    async def test_exit_status_code(self):
+        import subprocess
+        from ramune_ida.worker_handle import WorkerHandle
+
+        h = WorkerHandle()
+        h._proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+        assert await h._exit_status() == " (exit code 3)"
+
+
+class TestDispatchMemoryError:
+    def test_memory_error_maps_to_out_of_memory(self):
+        from ramune_ida.protocol import ErrorCode, Request
+        from ramune_ida.worker import dispatch as d
+
+        def _hog(params):
+            raise MemoryError
+
+        d.register_plugins({"__test_hog": _hog})
+        try:
+            resp = d.dispatch(Request(id="t1", method="plugin:__test_hog"))
+        finally:
+            d._PLUGIN_HANDLERS.pop("__test_hog", None)
+        assert resp.error is not None
+        assert resp.error.code == ErrorCode.OUT_OF_MEMORY

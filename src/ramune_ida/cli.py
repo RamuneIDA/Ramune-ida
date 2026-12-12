@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import signal
 from urllib.parse import urlparse
@@ -43,6 +44,30 @@ def parse_transport_url(url: str) -> tuple[str, str, int]:
     return transport, host, port
 
 
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+
+
+def parse_size(text: str) -> int:
+    """Parse a byte size such as ``4G``, ``512M``, ``1.5GiB`` or ``0``.
+
+    Units are binary (``1K`` = 1024 bytes); a bare number means bytes.
+    """
+    s = text.strip().upper()
+    for suffix in ("IB", "B"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+            break
+    unit = s[-1:] if s[-1:] in _SIZE_UNITS else ""
+    number = s[: len(s) - len(unit)]
+    try:
+        value = float(number)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid size: {text!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"size must be >= 0: {text!r}")
+    return int(value * _SIZE_UNITS[unit])
+
+
 def main() -> None:
     from ramune_ida.config import DEFAULT_DATA_DIR, ENV_DATA_DIR
 
@@ -71,6 +96,13 @@ def main() -> None:
         help="Python interpreter for Worker subprocesses (default: python)",
     )
     parser.add_argument(
+        "--worker-mem-limit", type=parse_size, default=0,
+        help=(
+            "Per-worker memory cap via RLIMIT_DATA, e.g. 4G, 512M; "
+            "0 = unlimited (default: 0)"
+        ),
+    )
+    parser.add_argument(
         "--data-dir", default=env_data_dir or DEFAULT_DATA_DIR,
         help=(
             "Base directory for projects and plugins "
@@ -80,6 +112,14 @@ def main() -> None:
     parser.add_argument(
         "--auto-save-interval", type=float, default=300.0,
         help="Seconds between auto-saves; 0 = disabled (default: 300)",
+    )
+    parser.add_argument(
+        "--idle-timeout", type=float, default=1800.0,
+        help=(
+            "Save and reap a worker idle (no activity, no running task) this "
+            "many seconds, freeing its memory and instance slot; the IDB stays "
+            "on disk and reopens on next use. 0 = disabled (default: 1800)"
+        ),
     )
     parser.add_argument(
         "--output-max-length", type=int, default=20_000,
@@ -131,9 +171,11 @@ def main() -> None:
 
     config = ServerConfig(
         worker_python=args.worker_python,
+        worker_mem_limit=args.worker_mem_limit,
         soft_limit=args.soft_limit,
         hard_limit=args.hard_limit,
         auto_save_interval=args.auto_save_interval,
+        idle_timeout=args.idle_timeout,
         data_dir=args.data_dir,
         output_max_length=args.output_max_length,
         exclude_tags=exclude_tags,

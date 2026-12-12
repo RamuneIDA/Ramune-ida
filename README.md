@@ -237,6 +237,7 @@ All data is stored under a single data directory (default `~/.ramune-ida`, confi
 |--------|---------|-------------|
 | `url` | `http://127.0.0.1:8000` | Transport URL |
 | `--worker-python` | `python` | Python interpreter for IDA workers |
+| `--worker-mem-limit` | `0` | Per-worker memory cap, e.g. `4G`, `512M` (0 = unlimited). Uses `RLIMIT_DATA`, so it works in containers without cgroup access |
 | `--soft-limit` | `4` | Advisory threshold for concurrent workers |
 | `--hard-limit` | `8` | Maximum concurrent workers (0 = unlimited) |
 | `--data-dir` | `~/.ramune-ida` | Data directory for projects and plugins (`RAMUNE_DATA_DIR`) |

@@ -11,6 +11,7 @@ FROM ida-pro:latest
 ENV TRANSPORT="http://0.0.0.0:8000"
 ENV SOFT_LIMIT=4
 ENV HARD_LIMIT=8
+ENV WORKER_MEM_LIMIT=0
 ENV RAMUNE_DATA_DIR="/data/ramune-ida"
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -31,4 +32,4 @@ RUN uv sync
 
 EXPOSE 8000
 
-ENTRYPOINT ["sh", "-c", "exec uv run ramune-ida $TRANSPORT --web --soft-limit $SOFT_LIMIT --hard-limit $HARD_LIMIT"]
+ENTRYPOINT ["sh", "-c", "exec uv run ramune-ida $TRANSPORT --web --soft-limit $SOFT_LIMIT --hard-limit $HARD_LIMIT --worker-mem-limit $WORKER_MEM_LIMIT"]
